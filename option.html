@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anypass Resale Watcher 設定</title>
+  <style>
+    :root {
+      --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #667085;
+      --border: #d0d5dd; --accent: #2563eb; --ok: #15803d; --err: #b42318;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #14171c; --card: #1e232b; --text: #e6e8eb; --muted: #9aa3af;
+        --border: #3a414c; --accent: #60a5fa; --ok: #4ade80; --err: #f87171;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 24px 16px; background: var(--bg); color: var(--text);
+      font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Segoe UI", sans-serif;
+    }
+    main {
+      max-width: 520px; margin: 0 auto; background: var(--card);
+      border: 1px solid var(--border); border-radius: 10px; padding: 20px;
+    }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    .lead { color: var(--muted); margin: 0 0 20px; font-size: 13px; }
+    .field { margin-bottom: 18px; }
+    label { display: block; font-weight: 600; margin-bottom: 4px; }
+    input {
+      width: 100%; padding: 8px 10px; font-size: 14px; color: var(--text);
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    }
+    select {
+      width: 100%; padding: 8px 10px; font-size: 14px; color: var(--text);
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    }
+    input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+    .hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+    button {
+      padding: 8px 16px; font-size: 14px; border-radius: 6px; cursor: pointer;
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    #status { font-size: 13px; min-height: 1.6em; }
+    #status.ok { color: var(--ok); }
+    #status.err { color: var(--err); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Anypass Resale Watcher 設定</h1>
+    <p class="lead">保存した設定は、次にリセール一覧ページを読み込んだときから使われます。</p>
+
+    <form id="form" novalidate>
+      <div class="field">
+        <label for="free_word">検索フリーワード</label>
+        <input id="free_word" type="text" autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label for="p_date">公演日</label>
+        <input id="p_date" type="text" placeholder="2026/12/20" autocomplete="off">
+        <div class="hint">「2026/12/20」や「12/20」の形式で入力します。複数あるときはカンマ（,）で区切ります。空欄なら公演日はチェックしません。</div>
+      </div>
+
+      <div class="field">
+        <label for="num_of_ticket">購入枚数</label>
+        <input id="num_of_ticket" type="number" min="1" step="1" inputmode="numeric">
+        <div class="hint">空欄なら枚数はチェックしません。</div>
+      </div>
+
+      <div class="field">
+        <label for="seat_type">席種</label>
+        <input id="seat_type" type="text" placeholder="S指定席" autocomplete="off">
+        <div class="hint">チケットに表示される席種と同じ文字列で入力します（例：S指定席）。複数あるときはカンマ（,）で区切ります。空欄なら席種はチェックしません。席種の表示がないチケットは、席種に関係なく対象になります。</div>
+      </div>
+
+      <div class="field">
+        <label for="reload_time">リロード間隔（秒）</label>
+        <input id="reload_time" type="number" min="1" step="0.5" inputmode="decimal" placeholder="4">
+        <div class="hint">空欄のときは 4 秒になります。</div>
+      </div>
+
+      <div class="field">
+        <label for="debug">デバッグフラグ</label>
+        <select id="debug">
+          <option value="0">0：デバッグOFF（本番モード）</option>
+          <option value="1">1：デバッグモード</option>
+        </select>
+        <div class="hint">デバッグモードでは、チケット詳細ページへ移動する直前に、対象チケットの情報（ライブタイトル・公演日・席種・枚数・遷移先URL）を、「購入手続きへ」をクリックする直前に「購入手続きのためのログイン画面へ遷移します」を、それぞれダイアログで表示します。</div>
+      </div>
+
+      <div class="actions">
+        <button type="submit" class="primary">保存</button>
+        <button type="button" id="reset">config.js の値に戻す</button>
+        <span id="status" role="status"></span>
+      </div>
+    </form>
+  </main>
+  <script src="config.js"></script>
+  <script src="option.js"></script>
+</body>
+</html>
