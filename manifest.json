@@ -1,22 +1,23 @@
 {
   "manifest_version": 3,
-  "name": "AnyPass リセール出品チケット監視",
+  "name": "Anypass Resale Watcher",
   "version": "1.0.0",
-  "description": "AnyPassのリセールチケット一覧(resale-list)を監視し、条件に合うチケットが出品されたら自動で検索条件を設定し、見つかったら該当チケットへ遷移します。",
+  "description": "store.anypass.jp のリセール一覧を自動リロードし、条件に合うチケット一覧から先頭のリセールを開いて購入手続きへ進ませる。",
   "permissions": ["storage"],
-  "host_permissions": [
-    "https://store.anypass.jp/resale-list*"
-  ],
-  "action": {
-    "default_popup": "options.html",
-    "default_title": "AnyPass 出品チケット監視 - 設定"
+  "options_ui": {
+    "page": "option.html",
+    "open_in_tab": true
   },
   "content_scripts": [
     {
       "matches": ["https://store.anypass.jp/resale-list*"],
-      "js": ["content.js"],
-      "run_at": "document_idle",
-      "all_frames": false
+      "js": ["config.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://store.anypass.jp/resale/*"],
+      "js": ["detail.js"],
+      "run_at": "document_idle"
     }
   ]
 }

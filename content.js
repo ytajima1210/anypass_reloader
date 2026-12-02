@@ -1,349 +1,461 @@
-// ============================================================================
-// AnyPass 出品チケット監視 - content script
-// ============================================================================
-// ★★★ 重要 ★★★
-// robots.txt の制限により実際のページHTMLを事前確認できていません。
-// 下記 SELECTORS は一般的な構造を想定した仮の値です。
-// 実際に使用する前に、対象ページを開いて DevTools (F12 → 「検証」) で
-// 各要素を調べ、実物のセレクタに書き換えてください。
-// ============================================================================
+(function () {
+  "use strict";
 
-const SELECTORS = {
-  // 画面上の「チケット絞り込み」ボタン(検索条件パネルを開くボタン)
-  filterOpenButton: '#js-ticket__filler',
+  // 念のため対象ページ以外では何もしない
+  if (location.hostname !== "store.anypass.jp" || !location.pathname.startsWith("/resale-list")) {
+    return;
+  }
 
-  // フリーワード入力欄
-  freeWordInput: 'input[name="free_word"]',
+  // 設定の読み込み：設定画面（option.html）で保存した値 → なければ config.js の値
+  var fileCfg = (typeof CONFIG !== "undefined" && CONFIG) || {};
+  var hasStorage = typeof chrome !== "undefined" && chrome.storage && chrome.storage.sync;
+  if (hasStorage) {
+    chrome.storage.sync.get("settings", function (data) {
+      run(Object.assign({}, fileCfg, (data && data.settings) || {}));
+    });
+  } else {
+    // ユーザースクリプト版は config.js（ファイル先頭の CONFIG）の値だけを使う
+    run(fileCfg);
+  }
 
-  // 「購入手続き中は除く」チェックボックス
-  excludeInProgressCheckbox: 'input[name="resale_item_not_being_purchased"]',
+  function run(cfg) {
+    var DEFAULT_RELOAD_SEC = 4;
+    var FILTER_ATTEMPT_KEY = "arw_filter_attempts";
+    var STOP_KEY = "arw_stopped";
+    var MAX_FILTER_ATTEMPTS = 2;
+    var LIST_WAIT_MS = 3000; // 一覧の描画を待つ最大時間
 
-  // 検索(絞り込み確定)実行ボタン
-  // name/idがなく button[type] + class のみのため、classで絞り込む。
-  // 同じclassを他のボタン(キャンセル等)が共有している可能性があるため、
-  // findSearchSubmitButton() 内でテキスト内容による確認も行っている。
-  searchSubmitButton: 'button[type="submit"].button__element.inverted',
-  // ボタンのテキストに含まれる文言(誤検出防止用の確認文字列)
-  searchSubmitButtonText: '検索',
+    var reloadSec = Number(cfg.reload_time);
+    if (!isFinite(reloadSec) || reloadSec <= 0) reloadSec = DEFAULT_RELOAD_SEC;
 
-  // チケット一覧の各アイテム(繰り返し要素)。
-  // このタグ自体が <a> であり、クリックすると詳細/購入ページへ遷移する。
-  ticketItem: 'a.item.resale-list-item',
+    var freeWord = cfg.free_word == null ? "" : String(cfg.free_word).trim();
+    var wantDates = [].concat(cfg.p_date == null ? [] : cfg.p_date)
+      .map(function (d) { return String(d).trim(); })
+      .filter(Boolean)
+      .map(parseDate)
+      .filter(Boolean);
+    var wantNum = cfg.num_of_ticket === null || cfg.num_of_ticket === "" || cfg.num_of_ticket === undefined
+      ? null
+      : parseInt(cfg.num_of_ticket, 10);
+    if (wantNum !== null && isNaN(wantNum)) wantNum = null;
+    var wantSeats = [].concat(cfg.seat_type == null ? [] : cfg.seat_type)
+      .map(normalizeSeat)
+      .filter(Boolean);
+    // デバッグフラグ（0: 本番モード / 1: デバッグモード）
+    var debugMode = Number(cfg.debug) === 1;
 
-  // アイテム内: 公演日を表示する要素(ticketItem からの相対セレクタ)
-  // <p class="date"><span wovn-ignore>日付</span></p>
-  ticketDate: 'p.date span[wovn-ignore]',
+    // ---------- ステータス表示 ----------
+    var badge = document.createElement("div");
+    badge.style.cssText =
+      "position:fixed;right:8px;bottom:8px;z-index:2147483647;padding:8px 10px;" +
+      "background:rgba(0,0,0,.8);color:#fff;font:12px/1.4 sans-serif;border-radius:6px;max-width:80vw;";
+    var badgeText = document.createElement("span");
+    var stopBtn = document.createElement("button");
+    stopBtn.style.cssText = "margin-left:8px;padding:2px 8px;font-size:12px;cursor:pointer;";
+    badge.appendChild(badgeText);
+    badge.appendChild(stopBtn);
+    document.body.appendChild(badge);
 
-  // アイテム内: 枚数を表示する要素(ticketItem からの相対セレクタ)
-  // <span class="ticket-info"><span wovn-ignore>枚数</span></span>
-  ticketNum: 'span.ticket-info span[wovn-ignore]',
-};
+    function status(msg) {
+      badgeText.textContent = "[Resale Watcher] " + msg;
+      console.log("[Resale Watcher]", msg);
+    }
 
-const STORAGE_KEY = 'apw_config';
-const APPLIED_FLAG_KEY = 'apw_search_applied'; // sessionStorage: リロードをまたいで保持される
-const DEFAULT_RELOAD_SEC = 4;
-const ELEMENT_WAIT_TIMEOUT_MS = 8000;
-const RESULT_WAIT_TIMEOUT_MS = 6000;
+    function isStopped() {
+      try { return sessionStorage.getItem(STOP_KEY) === "1"; } catch (e) { return false; }
+    }
+    function renderStopBtn() {
+      stopBtn.textContent = isStopped() ? "再開" : "停止";
+    }
+    stopBtn.addEventListener("click", function () {
+      try {
+        if (isStopped()) {
+          sessionStorage.removeItem(STOP_KEY);
+          location.reload();
+        } else {
+          sessionStorage.setItem(STOP_KEY, "1");
+          clearTimeout(reloadTimer);
+          status("停止中");
+        }
+      } catch (e) {}
+      renderStopBtn();
+    });
+    renderStopBtn();
 
-// ---------------------------------------------------------------------------
-// ユーティリティ
-// ---------------------------------------------------------------------------
+    if (isStopped()) {
+      status("停止中（「再開」で監視を再開）");
+      return;
+    }
 
-function log(...args) {
-  console.log('[AnyPass Watcher]', ...args);
-}
+    // ---------- ユーティリティ ----------
+    function textOf(el) {
+      return el ? (el.textContent || "").replace(/\s+/g, " ").trim() : "";
+    }
 
-function warn(...args) {
-  console.warn('[AnyPass Watcher]', ...args);
-}
+    // "2026/12/20(土)" "2026年12月20日" "12/20" などを {y, m, d} に変換
+    function parseDate(str) {
+      var nums = String(str).match(/\d+/g);
+      if (!nums) return null;
+      nums = nums.map(Number);
+      if (nums.length >= 3 && nums[0] > 31) return { y: nums[0], m: nums[1], d: nums[2] };
+      if (nums.length >= 2) return { y: null, m: nums[0], d: nums[1] };
+      return null;
+    }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function normalize(text) {
-  return (text || '')
-    .replace(/\s+/g, '')
-    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)) // 全角数字→半角
-    .trim();
-}
-
-function getConfig() {
-  return new Promise((resolve) => {
-    chrome.storage.local.get([STORAGE_KEY], (result) => {
-      const config = result[STORAGE_KEY] || {};
-      resolve({
-        free_word: (config.free_word || '').trim(),
-        p_date: (config.p_date || '').trim(),
-        num_of_ticket: (config.num_of_ticket || '').toString().trim(),
-        reload_time: (config.reload_time || '').toString().trim(),
+    function dateMatches(siteDateText) {
+      if (wantDates.length === 0) return true;
+      var site = parseDate(siteDateText);
+      if (!site) return false;
+      return wantDates.some(function (w) {
+        if (w.m !== site.m || w.d !== site.d) return false;
+        if (w.y && site.y && w.y !== site.y) return false;
+        return true;
       });
-    });
-  });
-}
-
-// 要素が出現するまで待つ(MutationObserver + タイムアウト)
-function waitForElement(selector, timeoutMs = ELEMENT_WAIT_TIMEOUT_MS, root = document) {
-  return new Promise((resolve) => {
-    const existing = root.querySelector(selector);
-    if (existing) {
-      resolve(existing);
-      return;
     }
 
-    const observer = new MutationObserver(() => {
-      const el = root.querySelector(selector);
-      if (el) {
-        observer.disconnect();
-        clearTimeout(timer);
-        resolve(el);
+    function numMatches(siteNumText) {
+      if (wantNum === null) return true;
+      var m = String(siteNumText).match(/\d+/);
+      return !!m && parseInt(m[0], 10) === wantNum;
+    }
+
+    // 未ログイン時はヘッダーに「ログイン／利用登録」ボタン（/login へのリンク）が表示される
+    function isLoggedIn() {
+      var loginLink = document.querySelector(
+        '.header a.menu__button[href$="/login"], .header .nav__container a[href$="/login"]'
+      );
+      return !loginLink;
+    }
+
+    // 席種の比較用に、全角英数→半角（NFKC）・空白の除去をそろえる
+    function normalizeSeat(s) {
+      var str = String(s == null ? "" : s);
+      if (str.normalize) str = str.normalize("NFKC");
+      return str.replace(/\s+/g, "");
+    }
+
+    // 席種の判定
+    // - 設定で席種が指定されていない場合は判定しない（常に一致扱い）
+    // - チケットに席種の表示がない（span.seat-icon が無い・空）場合も、席種の設定は無視する（一致扱い）
+    function seatMatches(siteSeatText) {
+      if (wantSeats.length === 0) return true;
+      var site = normalizeSeat(siteSeatText);
+      if (site === "") return true;
+      return wantSeats.indexOf(site) !== -1;
+    }
+
+    var reloadTimer = null;
+    function scheduleReload(reason) {
+      if (!isLoggedIn()) {
+        status(reason + " → 未ログインのためリロードしません（ログイン後にこのページを開き直してください）");
+        return;
       }
-    });
-
-    observer.observe(root === document ? document.body : root, {
-      childList: true,
-      subtree: true,
-    });
-
-    const timer = setTimeout(() => {
-      observer.disconnect();
-      resolve(null);
-    }, timeoutMs);
-  });
-}
-
-// 任意の条件関数(finderFn)がtruthyな要素を返すまで待つ汎用版
-// (単純なCSSセレクタだけでは一意に特定できない要素向け)
-function waitForCondition(finderFn, timeoutMs = ELEMENT_WAIT_TIMEOUT_MS) {
-  return new Promise((resolve) => {
-    const existing = finderFn();
-    if (existing) {
-      resolve(existing);
-      return;
+      status(reason + " → " + reloadSec + "秒後にリロード");
+      reloadTimer = setTimeout(function () {
+        if (!isStopped()) location.reload();
+      }, reloadSec * 1000);
     }
 
-    const observer = new MutationObserver(() => {
-      const el = finderFn();
-      if (el) {
-        observer.disconnect();
-        clearTimeout(timer);
-        resolve(el);
+    function sleep(ms) {
+      return new Promise(function (r) { setTimeout(r, ms); });
+    }
+
+    async function waitFor(fn, timeoutMs) {
+      var end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        var v = fn();
+        if (v) return v;
+        await sleep(100);
       }
-    });
-
-    observer.observe(document.body, { childList: true, subtree: true });
-
-    const timer = setTimeout(() => {
-      observer.disconnect();
-      resolve(null);
-    }, timeoutMs);
-  });
-}
-
-// 「検索」ボタンをclass + テキスト内容で特定する
-// (同一classを持つ他ボタンと誤認しないための対策)
-function findSearchSubmitButton() {
-  const candidates = Array.from(
-    document.querySelectorAll(SELECTORS.searchSubmitButton)
-  );
-
-  if (candidates.length === 0) return null;
-
-  // テキストが一致するものを優先
-  const textMatch = candidates.find((btn) =>
-    btn.textContent.trim().includes(SELECTORS.searchSubmitButtonText)
-  );
-  if (textMatch) return textMatch;
-
-  // 見つからない場合は最初の候補を使い、警告を出す
-  if (candidates.length > 0) {
-    warn(
-      `検索ボタンをテキスト「${SELECTORS.searchSubmitButtonText}」で特定できなかったため、` +
-      `class一致の最初の候補(${candidates.length}件中1件目)を使用します。誤動作の場合は要確認。`
-    );
-    return candidates[0];
-  }
-
-  return null;
-}
-
-// ステータス表示用のオーバーレイ(動作確認・デバッグ用)
-function ensureStatusOverlay() {
-  let el = document.getElementById('apw-status-overlay');
-  if (el) return el;
-
-  el = document.createElement('div');
-  el.id = 'apw-status-overlay';
-  el.style.cssText = [
-    'position:fixed',
-    'right:12px',
-    'bottom:12px',
-    'z-index:2147483647',
-    'background:rgba(17,24,39,0.9)',
-    'color:#fff',
-    'font-size:12px',
-    'line-height:1.5',
-    'padding:8px 12px',
-    'border-radius:8px',
-    'max-width:280px',
-    'font-family:sans-serif',
-    'box-shadow:0 2px 8px rgba(0,0,0,0.3)',
-  ].join(';');
-  document.documentElement.appendChild(el);
-  return el;
-}
-
-function showStatus(text) {
-  const el = ensureStatusOverlay();
-  const time = new Date().toLocaleTimeString('ja-JP');
-  el.textContent = `[監視中 ${time}] ${text}`;
-  log(text);
-}
-
-// ---------------------------------------------------------------------------
-// 検索条件の適用
-// ---------------------------------------------------------------------------
-
-async function applySearchFilter(config) {
-  showStatus('検索条件を設定しています…');
-
-  const filterButton = await waitForElement(SELECTORS.filterOpenButton);
-  if (!filterButton) {
-    warn('絞り込みボタンが見つかりません。SELECTORS.filterOpenButton を見直してください。');
-    return false;
-  }
-  filterButton.click();
-
-  const freeWordInput = await waitForElement(SELECTORS.freeWordInput);
-  if (!freeWordInput) {
-    warn('フリーワード入力欄が見つかりません。SELECTORS.freeWordInput を見直してください。');
-    return false;
-  }
-  const nativeSetter = Object.getOwnPropertyDescriptor(
-    window.HTMLInputElement.prototype,
-    'value'
-  ).set;
-  nativeSetter.call(freeWordInput, config.free_word || '');
-  freeWordInput.dispatchEvent(new Event('input', { bubbles: true }));
-  freeWordInput.dispatchEvent(new Event('change', { bubbles: true }));
-
-  const excludeCheckbox = await waitForElement(SELECTORS.excludeInProgressCheckbox);
-  if (!excludeCheckbox) {
-    warn('「購入手続き中は除く」チェックボックスが見つかりません。SELECTORS.excludeInProgressCheckbox を見直してください。');
-    return false;
-  }
-  if (!excludeCheckbox.checked) {
-    excludeCheckbox.click();
-  }
-
-  const submitButton = await waitForCondition(findSearchSubmitButton);
-  if (!submitButton) {
-    warn('検索ボタンが見つかりません。SELECTORS.searchSubmitButton / searchSubmitButtonText を見直してください。');
-    return false;
-  }
-
-  // クリックでページ遷移する可能性があるため、遷移前にフラグを立てておく
-  sessionStorage.setItem(APPLIED_FLAG_KEY, '1');
-  submitButton.click();
-
-  return true;
-}
-
-function isSearchAlreadyApplied() {
-  return sessionStorage.getItem(APPLIED_FLAG_KEY) === '1';
-}
-
-// ---------------------------------------------------------------------------
-// チケット一覧の確認・遷移
-// ---------------------------------------------------------------------------
-
-async function waitForResultsToRender() {
-  // 一覧アイテムが現れる、またはタイムアウトするまで待つ
-  await waitForElement(SELECTORS.ticketItem, RESULT_WAIT_TIMEOUT_MS);
-  // 遅延描画の可能性を考慮し少し待つ
-  await sleep(300);
-}
-
-function collectTicketItems() {
-  return Array.from(document.querySelectorAll(SELECTORS.ticketItem));
-}
-
-function findMatchingTicket(items, config) {
-  const targetDate = normalize(config.p_date);
-  const targetNum = normalize(config.num_of_ticket);
-
-  return items.find((item) => {
-    const dateEl = item.querySelector(SELECTORS.ticketDate);
-    const numEl = item.querySelector(SELECTORS.ticketNum);
-
-    const dateText = normalize(dateEl ? dateEl.textContent : '');
-    const numText = normalize(numEl ? numEl.textContent : '');
-
-    const dateOk = !targetDate || dateText.includes(targetDate);
-    const numOk = !targetNum || numText.includes(targetNum);
-
-    return dateOk && numOk;
-  });
-}
-
-function scheduleReload(reloadSec) {
-  showStatus(`条件に合うチケットが見つかりません。${reloadSec}秒後に再読み込みします。`);
-  setTimeout(() => {
-    location.reload();
-  }, reloadSec * 1000);
-}
-
-async function checkTicketsAndAct(config) {
-  const reloadSec =
-    config.reload_time && Number(config.reload_time) > 0
-      ? Number(config.reload_time)
-      : DEFAULT_RELOAD_SEC;
-
-  showStatus('チケット一覧を確認しています…');
-  await waitForResultsToRender();
-
-  const items = collectTicketItems();
-
-  if (items.length === 0) {
-    scheduleReload(reloadSec);
-    return;
-  }
-
-  const match = findMatchingTicket(items, config);
-
-  if (!match) {
-    scheduleReload(reloadSec);
-    return;
-  }
-
-  // ticketItem 自体が <a>(リンク)なので、直接クリックすれば遷移する
-  showStatus('条件に合うチケットを発見しました。ページへ移動します。');
-  match.click();
-}
-
-// ---------------------------------------------------------------------------
-// メイン処理
-// ---------------------------------------------------------------------------
-
-async function main() {
-  const config = await getConfig();
-
-  if (!isSearchAlreadyApplied()) {
-    const applied = await applySearchFilter(config);
-    if (!applied) {
-      showStatus('検索条件の設定に失敗しました。SELECTORS の設定を確認してください。');
-      return;
+      return fn();
     }
-    // クリック後にページ遷移/再描画が発生する想定のため、ここで処理を終える。
-    // 遷移後 or 再描画後にこのスクリプトが再度読み込まれ、
-    // isSearchAlreadyApplied() が true になるため checkTicketsAndAct に進む。
-    // SPAでページ遷移が発生しない場合は、下記を有効化してください:
-    // await sleep(1000);
-    // await checkTicketsAndAct(config);
-    return;
+
+    function setInputValue(input, value) {
+      var proto = Object.getPrototypeOf(input);
+      var desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(input, value);
+      else input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    // ---------- 検索条件の判定 ----------
+    // 検索フォームは POST 送信のため URL に条件は残らない。
+    // 検索後のページではフォームに現在の条件が入って表示されるので、フォームの値で判定する。
+    var SEARCH_FORM_SELECTOR = "#resale_sidebar_pc_search_form";
+
+    function getSearchForm() {
+      return document.querySelector(SEARCH_FORM_SELECTOR);
+    }
+
+    // フリーワード欄はスマホ用（#free_word_input, form属性でフォームに属する）と
+    // PC用（#free_word_input_pc）の2つがある
+    function getFreeWordInputs() {
+      var form = getSearchForm();
+      var list = Array.prototype.slice.call(document.querySelectorAll('input[name="free_word"]'));
+      if (form) {
+        var inForm = list.filter(function (el) { return el.form === form; });
+        if (inForm.length) return inForm;
+      }
+      return list;
+    }
+
+    function getTicketCountSelect() {
+      var form = getSearchForm();
+      return (form && form.querySelector('select[name="ticket_count"]')) ||
+        document.querySelector('select[name="ticket_count"]');
+    }
+
+    // 購入枚数の選択肢は「指定なし / 1 / 2 / 3（3枚以上）」
+    function wantTicketCountValue() {
+      if (wantNum === null) return "";
+      return String(Math.min(wantNum, 3));
+    }
+
+    function getEventSelect() {
+      var form = getSearchForm();
+      return (form && form.querySelector('select[name="search_event"]')) ||
+        document.querySelector('select[name="search_event"]');
+    }
+
+    // 公演（イベント）の選択肢の文字列から日付を取り出す。例: "LUNA SEA 2026/12/12 17:00 兵庫県"
+    function eventDateOf(text) {
+      var m = String(text).match(/(\d{4})\s*[\/\-.年]\s*(\d{1,2})\s*[\/\-.月]\s*(\d{1,2})/);
+      return m ? { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) } : null;
+    }
+
+    function sameDate(w, site) {
+      if (!site || w.m !== site.m || w.d !== site.d) return false;
+      return !(w.y && site.y && w.y !== site.y);
+    }
+
+    // 設定の公演日に一致する公演の選択肢（value）を決める。
+    // 戻り値: { value: "1004040" } 一意に決まった / { value: "" } 公演日の指定なし / { value: null, reason } 決められない
+    function resolveEvent() {
+      if (wantDates.length === 0) return { value: "" };
+      var sel = getEventSelect();
+      if (!sel) return { value: null, reason: "公演の選択欄が見つかりません" };
+
+      var opts = Array.prototype.filter.call(sel.options, function (o) { return o.value !== ""; });
+      var byDate = opts.filter(function (o) {
+        var d = eventDateOf(textOf(o));
+        return wantDates.some(function (w) { return sameDate(w, d); });
+      });
+      if (byDate.length === 0) return { value: null, reason: "公演日に一致する公演が選択肢にありません" };
+
+      // 同じ日に複数の公演がある場合は、フリーワード（アーティスト名など）を含むものに絞る
+      var candidates = byDate;
+      if (byDate.length > 1 && freeWord) {
+        var fw = normalizeSeat(freeWord).toLowerCase();
+        var byWord = byDate.filter(function (o) {
+          return normalizeSeat(textOf(o)).toLowerCase().indexOf(fw) !== -1;
+        });
+        if (byWord.length) candidates = byWord;
+      }
+      if (candidates.length > 1) {
+        return { value: null, reason: "公演日に一致する公演が複数あるため公演は指定しません" };
+      }
+      return { value: candidates[0].value, label: textOf(candidates[0]) };
+    }
+
+    var wantEvent = null; // main() の最初で resolveEvent() の結果を入れる
+
+    function isFilterApplied() {
+      var inputs = getFreeWordInputs();
+      var currentWord = inputs.length ? inputs[inputs.length - 1].value.trim() : "";
+      if (currentWord !== freeWord) return false;
+
+      var sel = getTicketCountSelect();
+      if (sel && sel.value !== wantTicketCountValue()) return false;
+
+      var ev = getEventSelect();
+      if (ev && wantEvent && wantEvent.value !== null && ev.value !== wantEvent.value) return false;
+
+      var check = document.querySelector('[name="resale_item_not_being_purchased"]');
+      if (check && !check.checked) return false;
+
+      return true;
+    }
+
+    function getFilterAttempts() {
+      try { return parseInt(sessionStorage.getItem(FILTER_ATTEMPT_KEY) || "0", 10) || 0; } catch (e) { return 0; }
+    }
+    function setFilterAttempts(n) {
+      try { sessionStorage.setItem(FILTER_ATTEMPT_KEY, String(n)); } catch (e) {}
+    }
+
+    async function applyFilter() {
+      var openBtn = document.getElementById("js-ticket__filler");
+      if (!openBtn) {
+        status("チケット絞り込みボタンが見つかりません");
+        return false;
+      }
+      openBtn.click();
+
+      var inputs = await waitFor(function () {
+        var l = getFreeWordInputs();
+        return l.length ? l : null;
+      }, 3000);
+      if (!inputs) {
+        status("フリーワード入力欄が見つかりません");
+        return false;
+      }
+      inputs.forEach(function (el) { setInputValue(el, freeWord); });
+      var input = inputs[inputs.length - 1];
+
+      var sel = getTicketCountSelect();
+      if (sel) {
+        var want = wantTicketCountValue();
+        var hasOption = Array.prototype.some.call(sel.options, function (o) { return o.value === want; });
+        if (hasOption) setInputValue(sel, want);
+        else status("購入枚数の選択肢「" + want + "」がありません");
+      } else {
+        status("購入枚数の選択欄が見つかりません");
+      }
+
+      // 公演日 → 公演（イベント）の選択
+      var evSel = getEventSelect();
+      if (evSel && wantEvent && wantEvent.value !== null) {
+        setInputValue(evSel, wantEvent.value);
+      } else if (wantEvent && wantEvent.reason) {
+        status(wantEvent.reason);
+        await sleep(800);
+      }
+
+      var check = document.querySelector('[name="resale_item_not_being_purchased"]');
+      if (check) {
+        if (!check.checked) check.click();
+        if (!check.checked) {
+          check.checked = true;
+          check.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      } else {
+        status("「購入手続き中は除く」チェックボックスが見つかりません");
+      }
+
+      var scope = input.closest("form") || document;
+      var searchBtn =
+        scope.querySelector("button.button__element.inverted") ||
+        document.querySelector("button.button__element.inverted");
+      if (!searchBtn) {
+        status("検索ボタンが見つかりません");
+        return false;
+      }
+      await sleep(200);
+      status("検索条件を設定して検索します");
+      searchBtn.click();
+      return true;
+    }
+
+    // ---------- チケット検索 ----------
+    function findTarget() {
+      var items = document.querySelectorAll("a.item.resale-list-item");
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        var dateEl = item.querySelector("p.date span[wovn-ignore]") || item.querySelector("p.date");
+        var numEl = item.querySelector("span.ticket-info span[wovn-ignore]") || item.querySelector("span.ticket-info");
+        var seatEl = item.querySelector("span.seat-icon span[wovn-ignore]") || item.querySelector("span.seat-icon");
+        var dateText = textOf(dateEl);
+        var numText = textOf(numEl);
+        var seatText = textOf(seatEl);
+        // 一覧の上から順に見るので、最初に条件を満たしたもの＝該当する席種の先頭のチケット
+        if (dateMatches(dateText) && numMatches(numText) && seatMatches(seatText)) {
+          return {
+            item: item,
+            title: textOf(item.querySelector("p.title")),
+            date: dateText,
+            num: numText,
+            seat: seatText,
+            count: items.length
+          };
+        }
+      }
+      return { item: null, count: items.length };
+    }
+
+    // ---------- メイン ----------
+    async function main() {
+      wantEvent = resolveEvent();
+      if (!isLoggedIn()) {
+        // 未ログイン時は検索条件の自動設定をしない
+      } else if (!isFilterApplied()) {
+        var attempts = getFilterAttempts();
+        if (attempts < MAX_FILTER_ATTEMPTS) {
+          setFilterAttempts(attempts + 1);
+          var ok = await applyFilter();
+          // 検索で画面遷移する場合はここで新しいページに切り替わる。
+          // 遷移しない（非同期で一覧更新される）場合に備えて少し待ってから一覧チェックへ進む
+          if (ok) await sleep(1500);
+        } else {
+          status("検索条件の自動設定をスキップ（試行上限）");
+        }
+      } else {
+        setFilterAttempts(0);
+      }
+
+      // 一覧の描画を待つ
+      await waitFor(function () {
+        return document.querySelector("a.item.resale-list-item");
+      }, LIST_WAIT_MS);
+
+      var result = findTarget();
+      if (result.item) {
+        var href = result.item.getAttribute("href");
+        status("対象チケット発見！ 公演日: " + result.date + " / 枚数: " + result.num + " / 席種: " + (result.seat || "（表示なし）"));
+        clearTimeout(reloadTimer);
+        try { sessionStorage.removeItem(FILTER_ATTEMPT_KEY); } catch (e) {}
+
+        // デバッグモード：チケット詳細ページへ移動する直前に、対象チケットの情報をダイアログで表示
+        if (debugMode) {
+          var lines = [
+            "【デバッグ】対象チケットが見つかりました",
+            "",
+            "ライブタイトル: " + (result.title || "（不明）"),
+            "公演日: " + result.date
+          ];
+          if (result.seat) lines.push("席種: " + result.seat); // 席種が存在する場合のみ
+          lines.push("枚数: " + result.num);
+          // 遷移先URL（? 以降のパラメータと # 以降を除いたもの）
+          var destUrl = "（不明）";
+          if (href) {
+            try {
+              var u = new URL(href, location.href);
+              destUrl = u.origin + u.pathname;
+            } catch (e) {
+              destUrl = String(href).split(/[?#]/)[0];
+            }
+          }
+          lines.push("遷移先URL: " + destUrl);
+          alert(lines.join("\n"));
+        }
+
+        // 詳細ページ（detail.js）に「この拡張機能が開いたページ」であることを伝える
+        if (href) {
+          try {
+            sessionStorage.setItem("arw_pending_detail", JSON.stringify({
+              path: new URL(href, location.href).pathname,
+              time: Date.now(),
+              debug: debugMode // 詳細ページでもデバッグモードのダイアログを出すため
+            }));
+          } catch (e) {}
+        }
+
+        result.item.click();
+        // click で遷移しなかった場合の保険
+        setTimeout(function () {
+          if (href && location.href.indexOf("/resale-list") !== -1) {
+            location.href = new URL(href, location.href).href;
+          }
+        }, 1000);
+        return;
+      }
+
+      scheduleReload("対象なし（一覧 " + result.count + " 件）");
+    }
+
+    main().catch(function (e) {
+      console.error(e);
+      scheduleReload("エラー: " + e.message);
+    });
   }
-
-  await checkTicketsAndAct(config);
-}
-
-main();
+})();
