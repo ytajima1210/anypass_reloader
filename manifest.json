@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Anypass Resale Watcher",
+  "version": "1.0.0",
+  "description": "store.anypass.jp のリセール一覧を自動リロードし、条件に合うチケット一覧から先頭のリセールを開いて購入手続きへ進ませる。",
+  "permissions": ["storage"],
+  "options_ui": {
+    "page": "option.html",
+    "open_in_tab": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://store.anypass.jp/resale-list*"],
+      "js": ["config.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://store.anypass.jp/resale/*"],
+      "js": ["detail.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
